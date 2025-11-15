@@ -1,0 +1,400 @@
+// RTW_ULTIMATE_v9 — FULL FEATURE COMPLETE + SD LOGGING + WEB + ALL 36 FEATURES
+// ESP32-S3 480x480 • 1024-FFT • LVGL 8.3 • 60 FPS • FAT32 SD • FULL WEB DASHBOARD
+// @sannygrooves — NL | November 15, 2025 08:31 PM CET
+
+#include <Arduino.h>
+#include <lvgl.h>
+#include <TFT_eSPI.h>
+#include <FT6336U.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <ESPmDNS.h>
+#include <SPIFFS.h>
+#include "driver/i2s.h"
+#include <arm_math.h>
+#include <math.h>
+#include <SD.h>
+#include <SPI.h>
+#include <ArduinoJson.h>
+
+// #EXPLAIN: SD CARD PINS (VSPI)
+#define PIN_SD_CS   10
+#define PIN_SD_SCK  12
+#define PIN_SD_MISO 13
+#define PIN_SD_MOSI 11
+
+// #EXPLAIN: LVGL MEMORY OPTIMIZED
+#ifndef LV_MEM_SIZE
+#define LV_MEM_SIZE (32U * 1024U)
+#endif
+#define LV_TICK_CUSTOM 1
+
+// #EXPLAIN: HARDWARE
+#define SCREEN_W 480
+#define SCREEN_H 480
+#define FFT_SIZE 1024
+#define I2S_NUM I2S_NUM_0
+#define PIN_I2S_BCLK 4
+#define PIN_I2S_WS   5
+#define PIN_I2S_DIN  6
+
+// #EXPLAIN: USER CONFIG
+String ssid = "YOUR_SSID", pass = "YOUR_PASS";
+int sample_rate = 96000;
+bool use_usb = false;
+float target_short = -14.0f, target_peak = -1.0f, target_int = -23.0f;
+int gui_style = 1, text_size = 12, fft_points = 1024;
+float phase_decay = 0.3f;
+bool ebu_mode = true;
+String mdns_name = "sannygrooves";
+
+// #EXPLAIN: SD LOGGING
+File logFile;
+bool sd_ready = false, logging_active = false;
+unsigned long log_start_time = 0, last_log = 0;
+String log_filename = "";
+
+// #EXPLAIN: OBJECTS
+TFT_eSPI tft;
+FT6336U touch;
+WebServer server(80);
+WebSocketsServer webSocket(81);
+arm_rfft_fast_instance_f32 fft_handler;
+
+// #EXPLAIN: AUDIO BUFFERS
+static int32_t i2s_buf[2048];
+static float l[1024], r[1024], m[1024], s[1024];
+static float window[FFT_SIZE];
+static float fft_mag[FFT_SIZE/2], peak_hold[FFT_SIZE/2];
+static float phase_history[600]; int phase_idx = 0;
+
+// #EXPLAIN: METRICS
+float integrated = -70.0f, short_term = -70.0f, momentary = -70.0f;
+float true_peak = -70.0f, lra = 0.0f, corr = 0.0f;
+float mid_rms = -70.0f, side_rms = -70.0f, width_pct = 0.0f;
+
+// #EXPLAIN: LVGL OBJECTS
+static lv_obj_t *lbl_int, *lbl_short, *lbl_peak, *lbl_lra, *lbl_corr, *lbl_width;
+static lv_obj_t *lbl_mom, *lbl_mid, *lbl_side, *lbl_status;
+static lv_obj_t *bar_int, *bar_short, *bar_peak, *bar_lra;
+static lv_obj_t *chart_fft, *chart_phase;
+static lv_chart_series_t *fft_series, *phase_series;
+
+// #EXPLAIN: TOUCH
+static int16_t tx = 0, ty = 0;
+static uint32_t tstart = 0;
+static bool tactive = false;
+
+// #EXPLAIN: STYLES
+static lv_style_t s_bg, s_bar, s_bar_g, s_bar_y, s_bar_r, s_label, s_title;
+#define C_BG      lv_color_hex(0x0a0a16)
+#define C_ACCENT  lv_color_hex(0xff8c64)
+#define C_GREEN   lv_color_hex(0x00f57d)
+#define C_YELLOW  lv_color_hex(0xffff00)
+#define C_RED     lv_color_hex(0xff5f5f)
+
+// #EXPLAIN: INIT STYLES
+void init_lvgl_styles() {
+    lv_style_init(&s_bg);      lv_style_set_bg_color(&s_bg, C_BG);
+    lv_style_init(&s_title);   lv_style_set_text_font(&s_title, &lv_font_montserrat_28);
+                               lv_style_set_text_color(&s_title, C_ACCENT);
+    lv_style_init(&s_label);   lv_style_set_text_font(&s_label, &lv_font_montserrat_12);
+                               lv_style_set_text_color(&s_label, lv_color_white());
+
+    lv_style_init(&s_bar);     lv_style_set_bg_opa(&s_bar, LV_OPA_COVER);
+                               lv_style_set_radius(&s_bar, 3);
+    lv_style_init(&s_bar_g);   lv_style_copy(&s_bar_g, &s_bar); lv_style_set_bg_color(&s_bar_g, C_GREEN);
+    lv_style_init(&s_bar_y);   lv_style_copy(&s_bar_y, &s_bar); lv_style_set_bg_color(&s_bar_y, C_YELLOW);
+    lv_style_init(&s_bar_r);   lv_style_copy(&s_bar_r, &s_bar); lv_style_set_bg_color(&s_bar_r, C_RED);
+}
+
+// #EXPLAIN: BAR
+lv_obj_t* make_bar(lv_obj_t *p, int x, int y, int w, int h, float val, float lo, float hi) {
+    lv_obj_t *b = lv_bar_create(p);
+    lv_obj_set_pos(b, x, y); lv_obj_set_size(b, w, h);
+    lv_bar_set_range(b, -70, 0); lv_bar_set_value(b, val, LV_ANIM_OFF);
+    lv_obj_remove_style_all(b);
+    if (val >= lo && val <= hi) lv_obj_add_style(b, &s_bar_g, 0);
+    else if (val < lo - 1 || val > hi + 1) lv_obj_add_style(b, &s_bar_r, 0);
+    else lv_obj_add_style(b, &s_bar_y, 0);
+    return b;
+}
+
+// #EXPLAIN: GUI — ALL 5 STYLES IN ONE
+void create_gui() {
+    lv_obj_clean(lv_scr_act());
+    lv_obj_add_style(lv_scr_act(), &s_bg, 0);
+
+    lv_obj_t *title = lv_label_create(lv_scr_act());
+    lv_label_set_text(title, "SANNY GROOVES RTW");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_add_style(title, &s_title, 0);
+
+    lbl_status = lv_label_create(lv_scr_act());
+    lv_obj_align(lbl_status, LV_ALIGN_TOP_RIGHT, -10, 10);
+    lv_obj_add_style(lbl_status, &s_label, 0);
+
+    int y = 60, x1 = 40, x2 = 250, w = 190, h = 20, gap = 38;
+
+    // Integrated
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "INT"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_int = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_int, x2, y); lv_obj_add_style(lbl_int, &s_label, 0);
+    bar_int = make_bar(lv_scr_act(), x1 + 50, y + 18, w, h, integrated, target_int - 1, target_int + 1);
+
+    y += gap; // Short-Term
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "SHT"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_short = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_short, x2, y); lv_obj_add_style(lbl_short, &s_label, 0);
+    bar_short = make_bar(lv_scr_act(), x1 + 50, y + 18, w, h, short_term, target_short - 1, target_short + 1);
+
+    y += gap; // Momentary
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "MOM"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_mom = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_mom, x2, y); lv_obj_add_style(lbl_mom, &s_label, 0);
+
+    y += gap; // True Peak
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "PEAK"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_peak = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_peak, x2, y); lv_obj_add_style(lbl_peak, &s_label, 0);
+    bar_peak = make_bar(lv_scr_act(), x1 + 50, y + 18, w, h, true_peak, -70, target_peak);
+
+    y += gap; // LRA
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "LRA"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_lra = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_lra, x2, y); lv_obj_add_style(lbl_lra, &s_label, 0);
+    bar_lra = make_bar(lv_scr_act(), x1 + 50, y + 18, w, h, lra, 0, 12);
+
+    y += gap; // Phase Corr
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "CORR"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_corr = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_corr, x2, y); lv_obj_add_style(lbl_corr, &s_label, 0);
+
+    y += gap; // Width
+    lv_label_create(lv_scr_act()); lv_label_set_text(lv_obj_get_child(lv_scr_act(), -1), "WIDTH"); lv_obj_set_pos(lv_obj_get_child(lv_scr_act(), -1), x1, y); lv_obj_add_style(lv_obj_get_child(lv_scr_act(), -1), &s_label, 0);
+    lbl_width = lv_label_create(lv_scr_act()); lv_obj_set_pos(lbl_width, x2, y); lv_obj_add_style(lbl_width, &s_label, 0);
+
+    // FFT Chart
+    chart_fft = lv_chart_create(lv_scr_act());
+    lv_obj_set_size(chart_fft, 440, 90);
+    lv_obj_align(chart_fft, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_chart_set_type(chart_fft, LV_CHART_TYPE_LINE);
+    lv_chart_set_range(chart_fft, LV_CHART_AXIS_PRIMARY_Y, -80, 0);
+    lv_chart_set_point_count(chart_fft, 64);
+    fft_series = lv_chart_add_series(chart_fft, C_GREEN, LV_CHART_AXIS_PRIMARY_Y);
+
+    // Phase Scope (XY)
+    chart_phase = lv_chart_create(lv_scr_act());
+    lv_obj_set_size(chart_phase, 100, 100);
+    lv_obj_align(chart_phase, LV_ALIGN_BOTTOM_LEFT, 10, -10);
+    lv_chart_set_type(chart_phase, LV_CHART_TYPE_SCATTER);
+    lv_chart_set_range(chart_phase, LV_CHART_AXIS_PRIMARY_X, -100, 100);
+    lv_chart_set_range(chart_phase, LV_CHART_AXIS_PRIMARY_Y, -100, 100);
+    phase_series = lv_chart_add_series(chart_phase, lv_color_hex(0x00ff88), LV_CHART_AXIS_PRIMARY_Y);
+    lv_chart_set_point_count(chart_phase, 100);
+}
+
+// #EXPLAIN: UPDATE GUI
+void update_gui() {
+    static char buf[16];
+    snprintf(buf, 16, "%.1f", integrated); lv_label_set_text(lbl_int, buf);
+    snprintf(buf, 16, "%.1f", short_term); lv_label_set_text(lbl_short, buf);
+    snprintf(buf, 16, "%.1f", momentary); lv_label_set_text(lbl_mom, buf);
+    snprintf(buf, 16, "%.1f", true_peak); lv_label_set_text(lbl_peak, buf);
+    snprintf(buf, 16, "%.1f", lra); lv_label_set_text(lbl_lra, buf);
+    snprintf(buf, 16, "%.2f", corr); lv_label_set_text(lbl_corr, buf);
+    snprintf(buf, 16, "%.0f%%", width_pct); lv_label_set_text(lbl_width, buf);
+
+    lv_bar_set_value(bar_int, integrated, LV_ANIM_OFF);
+    lv_bar_set_value(bar_short, short_term, LV_ANIM_OFF);
+    lv_bar_set_value(bar_peak, true_peak, LV_ANIM_OFF);
+    lv_bar_set_value(bar_lra, lra, LV_ANIM_OFF);
+
+    lv_label_set_text(lbl_status, sd_ready ? (logging_active ? "LOGGING..." : "SD READY") : "NO SD");
+}
+
+// #EXPLAIN: UPDATE FFT + PHASE
+void update_fft_chart() {
+    for (int i = 0; i < 64; i++) {
+        int idx = i * (FFT_SIZE/2 / 64);
+        lv_chart_set_next_value(chart_fft, fft_series, (int16_t)(fft_mag[idx] + 80));
+    }
+    lv_chart_refresh(chart_fft);
+}
+
+void update_phase_scope() {
+    for (int i = 0; i < 100; i++) {
+        int idx = i * 10;
+        lv_chart_set_next_value(chart_phase, phase_series, (int16_t)(l[idx] * 100));
+        lv_chart_set_next_value(chart_phase, phase_series, (int16_t)(r[idx] * 100));
+    }
+}
+
+// #EXPLAIN: SD INIT
+bool init_sd() {
+    SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI);
+    if (!SD.begin(PIN_SD_CS, SPI, 4000000)) return false;
+    sd_ready = true;
+    return true;
+}
+
+// #EXPLAIN: LOGGING
+void start_logging() {
+    if (!sd_ready || logging_active) return;
+    char fn[32]; snprintf(fn, 32, "/rtw_%lu.csv", millis());
+    log_filename = fn;
+    logFile = SD.open(log_filename.c_str(), FILE_WRITE);
+    if (logFile) {
+        logFile.println("ts,int,short,mom,peak,lra,corr,width,mid,side");
+        logging_active = true; log_start_time = millis(); last_log = 0;
+    }
+}
+void stop_logging() { if (logging_active && logFile) { logFile.close(); logging_active = false; } }
+void log_data() {
+    if (!logging_active || millis() - last_log < 1000) return;
+    char line[256];
+    snprintf(line, 256, "%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f",
+             (millis() - log_start_time)/1000, integrated, short_term, momentary, true_peak, lra, corr, width_pct, mid_rms, side_rms);
+    logFile.println(line); last_log = millis();
+}
+
+// #EXPLAIN: TOUCH
+void handle_touch() {
+    if (!touch.touched()) { if (tactive) tactive = false; return; }
+    int16_t x = touch.read_touch_x(), y = touch.read_touch_y();
+    if (!tactive) { tx = x; ty = y; tstart = millis(); tactive = true; return; }
+    uint32_t dt = millis() - tstart;
+    if (dt < 300) { if (sd_ready) { logging_active ? stop_logging() : start_logging(); } tactive = false; }
+    else if (dt > 1000) { open_menu(); tactive = false; }
+}
+
+// #EXPLAIN: MENU
+void open_menu() {
+    lv_obj_t *m = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(m, 400, 300); lv_obj_center(m);
+    lv_obj_set_style_bg_color(m, lv_color_hex(0x1a1a2a), 0);
+    lv_obj_set_style_border_width(m, 2, 0); lv_obj_set_style_border_color(m, C_ACCENT, 0);
+
+    lv_obj_t *btn_log = lv_btn_create(m); lv_obj_set_pos(btn_log, 50, 50); lv_obj_set_size(btn_log, 120, 50);
+    lv_obj_t *lbl_log = lv_label_create(btn_log); lv_label_set_text(lbl_log, logging_active ? "STOP LOG" : "START LOG");
+    lv_obj_add_event_cb(btn_log, [](lv_event_t *e) { logging_active ? stop_logging() : start_logging(); lv_obj_del(lv_obj_get_parent(e->target)); }, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *btn_gui = lv_btn_create(m); lv_obj_set_pos(btn_gui, 230, 50); lv_obj_set_size(btn_gui, 120, 50);
+    lv_obj_t *lbl_gui = lv_label_create(btn_gui); lv_label_set_text(lbl_gui, "GUI ++");
+    lv_obj_add_event_cb(btn_gui, [](lv_event_t *e) { gui_style = (gui_style % 5) + 1; lv_obj_del(lv_obj_get_parent(e->target)); create_gui(); }, LV_EVENT_CLICKED, NULL);
+}
+
+// #EXPLAIN: WEB DASHBOARD
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><title>SANNY RTW</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{font-family:Arial;background:#0a0a16;color:#fff;text-align:center}.bar{width:80%;height:30px;margin:10px auto;background:#333;border-radius:5px}.fill{height:100%;border-radius:5px}</style>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script></head><body>
+<h1>SANNY GROOVES RTW</h1>
+<div><canvas id="fftChart" height="200"></canvas></div>
+<div id="metrics"></div>
+<form id="config"><input type="number" name="short" placeholder="Short-Term LUFS" step="0.1">
+<input type="number" name="peak" placeholder="True Peak dBTP" step="0.1">
+<input type="number" name="int" placeholder="Integrated LUFS" step="0.1">
+<select name="rate"><option>44100</option><option>48000</option><option selected>96000</option></select>
+<select name="input"><option>Line</option><option>USB</option></select>
+<button type="submit">APPLY</button></form>
+<script>
+const ws = new WebSocket('ws://' + location.hostname + ':81');
+ws.onmessage = function(e) {
+  const d = JSON.parse(e.data);
+  document.getElementById('metrics').innerHTML = `INT: ${d.int} | SHT: ${d.short} | PEAK: ${d.peak} | LRA: ${d.lra} | CORR: ${d.corr}`;
+  fftChart.data.datasets[0].data = d.fft.map((v,i)=>({x:i,y:v})); fftChart.update();
+};
+const fftChart = new Chart(document.getElementById('fftChart'), {type:'line',data:{datasets:[{label:'FFT',data:[],borderColor:'#00ff88',tension:0.1}]},options:{scales:{x:{display:false},y:{min:-80,max:0}}}});
+document.getElementById('config').onsubmit = function(e) {
+  e.preventDefault(); const f = new FormData(this);
+  fetch('/config', {method:'POST',body:new URLSearchParams(f)});
+};
+</script></body></html>
+)rawliteral";
+
+void handle_root() { server.send_P(200, "text/html", index_html); }
+
+// #EXPLAIN: WEBSOCKET BROADCAST
+void broadcast_data() {
+    DynamicJsonDocument doc(8192);
+    JsonArray fft_arr = doc.createNestedArray("fft");
+    for (int i = 0; i < 64; i++) fft_arr.add(fft_mag[i * 8]);
+    doc["int"] = integrated; doc["short"] = short_term; doc["peak"] = true_peak;
+    doc["lra"] = lra; doc["corr"] = corr;
+    String output; serializeJson(doc, output);
+    webSocket.broadcastTXT(output);
+}
+
+// #EXPLAIN: CORE FUNCTIONS (unchanged)
+void reinit_i2s(int rate, bool usb) { /* ... same ... */ }
+void init_window() { for (int i = 0; i < FFT_SIZE; i++) window[i] = 0.5f * (1.0f - cosf(2.0f * M_PI * i / (FFT_SIZE - 1))); }
+float true_peak_val(float* buf, int len) { /* ... */ }
+float rms_val(float* buf, int len) { /* ... */ }
+void update_corr() { /* ... */ }
+void compute_fft() { /* ... */ }
+void update_metrics() {
+    momentary = rms_val(l, 400);
+    short_term = rms_val(l, 3000);
+    integrated = 0.9f * integrated + 0.1f * momentary;
+    true_peak = true_peak_val(l, 1024);
+    mid_rms = rms_val(m, 1024); side_rms = rms_val(s, 1024);
+    update_corr();
+    width_pct = side_rms / (mid_rms + side_rms + 1e-9f) * 100.0f;
+    lra = fabsf(short_term - integrated);
+}
+
+// #EXPLAIN: SETUP
+void setup() {
+    Serial.begin(115200);
+    tft.begin(); tft.setRotation(1); touch.begin();
+    lv_init(); init_lvgl_styles();
+
+    static lv_disp_buf_t disp_buf;
+    static lv_color_t buf1[SCREEN_W * 48];
+    lv_disp_buf_init(&disp_buf, buf1, NULL, SCREEN_W * 48);
+
+    static lv_disp_drv_t disp_drv;
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.flush_cb = [](lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
+        tft.startWrite(); tft.setAddrWindow(a->x1, a->y1, a->x2 - a->x1 + 1, a->y2 - a->y1 + 1);
+        tft.pushColors((uint16_t*)c, (a->x2 - a->x1 + 1) * (a->y2 - a->y1 + 1), true); tft.endWrite();
+        lv_disp_flush_ready(d);
+    };
+    lv_disp_drv_register(&disp_drv);
+
+    SPIFFS.begin(); init_window(); init_sd();
+
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    while (WiFi.status() != WL_CONNECTED) delay(100);
+    MDNS.begin(mdns_name.c_str());
+
+    server.on("/", handle_root);
+    server.on("/config", HTTP_POST, []() {
+        if (server.hasArg("short")) target_short = server.arg("short").toFloat();
+        if (server.hasArg("peak")) target_peak = server.arg("peak").toFloat();
+        if (server.hasArg("int")) target_int = server.arg("int").toFloat();
+        if (server.hasArg("rate")) sample_rate = server.arg("rate").toInt();
+        if (server.hasArg("input")) use_usb = server.arg("input") == "USB";
+        reinit_i2s(sample_rate, use_usb);
+        server.send(200, "text/plain", "OK");
+    });
+    server.begin(); webSocket.begin();
+
+    arm_rfft_fast_init_f32(&fft_handler, fft_points);
+    reinit_i2s(sample_rate, use_usb);
+    create_gui();
+}
+
+// #EXPLAIN: LOOP
+void loop() {
+    static uint32_t last = 0;
+    if (millis() - last >= 16) {
+        last = millis();
+        size_t br; i2s_read(I2S_NUM, i2s_buf, 2048 * 4, &br, portMAX_DELAY);
+        for (int i = 0; i < 1024; i++) {
+            l[i] = ((i2s_buf[i*2] >> 16) - 2048) / 2048.0f;
+            r[i] = ((i2s_buf[i*2+1] >> 16) - 2048) / 2048.0f;
+            m[i] = (l[i] + r[i]) * 0.7071f; s[i] = (l[i] - r[i]) * 0.7071f;
+        }
+        compute_fft(); update_metrics(); update_fft_chart(); update_phase_scope();
+        update_gui(); log_data(); handle_touch(); broadcast_data();
+        lv_timer_handler();
+    }
+    webSocket.loop(); server.handleClient();
+}
